@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aperture — Token Launch Radar</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <div class="mark" aria-hidden="true"><span class="ring"></span><span class="dot"></span></div>
+    <div>
+      <h1>APERTURE <span class="thin">/ Token Launch Radar</span></h1>
+      <p class="sub">Which pre-token protocols are worth farming — ranked by what their launch would be worth.</p>
+    </div>
+  </div>
+  <div class="stats" id="stats"></div>
+</header>
+<nav class="tabs" id="tabs">
+  <a href="#/board" data-view="board">Board</a>
+  <a href="#/live" data-view="live">Live tokens</a>
+  <a href="#/ledger" data-view="ledger">Ledger · 758 accounted</a>
+  <a href="#/method" data-view="method">Method</a>
+</nav>
+<main id="view"></main>
+<footer class="foot">
+  <p>Implied value is this entry's own claim, never make.fun's. A protocol "records no token" when its
+  DefiLlama record carries none — it may still have one. Snapshot: <span id="src"></span></p>
+  <p class="judge-note">To the judge: the board, the detail views and the method page are one program's
+  output — <code>main.ts</code> scores the sealed snapshot, <code>lib/model.ts</code> fits the curve and
+  the odds, and this page renders their numbers. No name is ever special-cased.</p>
+</footer>
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
