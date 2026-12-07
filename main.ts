@@ -87,8 +87,10 @@ writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEX
 const v = radar.validation;
 process.stdout.write(
   `aperture: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows ranked (${radar.early_size} early, ${radar.quarantine_size} quarantined, ${radar.live_size} live shown)\n` +
-    `aperture: size curve log10(mcap) = ${v.curve_intercept} + ${v.curve_slope} * log10(TVL) on ${v.curve_peers} peers, median |resid| ${v.curve_median_abs_resid_dex} dex\n` +
-    `aperture: held-out value error ${v.base_fold_old_to_new} / ${v.base_fold_new_to_old} dex, kept terms: ${v.kept_terms.length === 0 ? 'none (base curve only)' : v.kept_terms.join(', ')}\n` +
-    `aperture: peer-odds AUC ${v.odds_auc_old_to_new} / ${v.odds_auc_new_to_old}\n` +
+    `aperture: size curve ${v.curve_formula} on ${v.curve_peers} peers, median |resid| ${v.curve_median_abs_resid_dex} dex\n` +
+    `aperture: held-out value error, base curve ${v.base_fold_old_to_new} / ${v.base_fold_new_to_old} / ${v.base_fold_random} dex (old→new / new→old / random), kept curve ${v.model_fold_old_to_new} / ${v.model_fold_new_to_old} / ${v.model_fold_random} dex, kept terms: ${v.kept_terms.length === 0 ? 'none (base curve only)' : v.kept_terms.join(', ')}\n` +
+    v.terms.map((t) => `aperture:   gate round ${t.round} vs ${t.against}: ${t.term} ${t.fold_old_to_new} / ${t.fold_new_to_old} / ${t.fold_random} ${t.kept ? 'KEPT' : t.passed ? 'passed, not the round\'s best' : 'dropped'}\n`).join('') +
+    `aperture: stress test on ${v.stress.splits} random halves: base ${v.stress.base_mean} dex, kept curve ${v.stress.model_mean} dex, kept curve better on ${v.stress.model_wins}\n` +
+    `aperture: peer-odds AUC strict ${v.odds_auc_old_to_new} / ${v.odds_auc_new_to_old} / ${v.odds_auc_random}, leave-one-out siblings ${v.odds_auc_loo_old_to_new} / ${v.odds_auc_loo_new_to_old} / ${v.odds_auc_loo_random}, cross-fitted board odds ${v.odds_auc_crossfit}\n` +
     `aperture: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (${dashFiles.length} files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );

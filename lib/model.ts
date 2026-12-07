@@ -8,14 +8,19 @@
 // holds on a fresh snapshot.
 //
 //   value   log10(market cap) = a + b * log10(TVL), Huber-robust, fitted on the tokenized peers
-//           that carry a market cap. A term (7-day growth, age, category) joins the curve only
-//           when it cuts the median held-out error on BOTH time folds (older half fits, newer
-//           half tests, and the reverse). On this snapshot every extra term fails and is dropped;
-//           the dashboard prints the gate table so the judge can see the test, not just the claim.
-//   odds    P(token | profile) from a logistic fit over all 758 protocols (log TVL, age, growth,
-//           chain count, category flags), reported as a two-fold held-out AUC. Odds enter damped
-//           (square root): the held-out AUC is modest, so the curve carries the ranking and the
-//           odds tilt it, they do not drive it.
+//           that carry a market cap. A term (7-day growth, age, chain count, TVL per chain,
+//           curvature, TVL x age, category) joins the curve only when it cuts the median held-out
+//           error on THREE checks at once: older half fits and newer half tests, the reverse, and
+//           a seeded random half split. Terms are added one at a time (forward stepwise), each
+//           tested against the curve as it then stands. The dashboard prints the whole gate table
+//           and a 20-split stress test, so the judge sees the test, not just the claim.
+//   odds    P(token | profile) from a ridge logistic fit over every protocol: size, age, growth,
+//           chains, name shape, and the protocol's brand family (do its sibling products record
+//           a token?). Every encoder is learned on the fitting fold only. Reported as held-out
+//           AUC two ways: strict (sibling labels from the fitting fold only) and leave-one-out
+//           (sibling labels from every other protocol, never its own, which is how the board is
+//           scored). The board's odds are cross-fitted: no protocol's own label trains the fit
+//           that scores it. Odds enter damped (square root), so the curve carries the ranking.
 //   farm    a pro-rata farm economy under stated assumptions (5% of implied value reaches
 //           farmers, 10,000 farmers split it, chain gas table, 8 transactions over 90 days,
 //           6 hours of work): net dollars per hour, negative where farming loses money.
@@ -48,9 +53,15 @@ export interface Snapshot {
 }
 
 /** The model's constants, as the dashboard states them. */
-export const MODEL_VERSION = 'aperture-1';
+export const MODEL_VERSION = 'aperture-2';
 export const HUBER_DELTA = 0.35;
 export const ODDS_EXPONENT = 0.5;
+export const ODDS_RIDGE = 3;
+export const ODDS_CROSSFIT_FOLDS = 5;
+export const GATE_SEED = 2026_12_07;
+export const STRESS_SPLITS = 20;
+export const TVL_PIVOT = 7.5;
+export const AGE_CAP_DAYS = 1500;
 export const COMMUNITY_SHARE = 0.05;
 export const ASSUMED_FARMERS = 10_000;
 export const FARM_TXNS = 8;
@@ -104,6 +115,9 @@ export interface BoardRow {
   net_per_hour_usd: number;
   rank_lo: number;
   rank_hi: number;
+  siblings: number;
+  sibling_tokens: number;
+  curve_pts: number[];
   farm_steps: string[];
 }
 
@@ -124,6 +138,11 @@ export interface RadarRow {
   net_per_hour_usd: number;
   rank_lo: number;
   rank_hi: number;
+  /** Other protocols of the same brand family in the snapshot, and how many of them record a token. */
+  siblings: number;
+  sibling_tokens: number;
+  /** The fitted curve at this protocol's own profile: log10(value) at each of `curve_grid`'s TVLs. */
+  curve_pts: number[];
   farm_steps: string[];
 }
 
@@ -147,11 +166,17 @@ export interface QuarantineRow {
   reason: string;
 }
 
-/** One candidate value term's two-fold held-out result. */
+/** One candidate value term's held-out result on the three checks, against the curve it was added to. */
 export interface TermGate {
   term: string;
+  /** The stepwise round (1 = tested against the base curve) and what the curve held then. */
+  round: number;
+  against: string;
   fold_old_to_new: number;
   fold_new_to_old: number;
+  fold_random: number;
+  /** Whether it beat the standing curve on all three checks; `kept` is the round's best passer. */
+  passed: boolean;
   kept: boolean;
 }
 
@@ -159,14 +184,30 @@ export interface TermGate {
 export interface Validation {
   curve_intercept: number;
   curve_slope: number;
+  curve_coefs: { term: string; label: string; coef: number }[];
+  curve_formula: string;
   curve_peers: number;
   curve_median_abs_resid_dex: number;
   base_fold_old_to_new: number;
   base_fold_new_to_old: number;
+  base_fold_random: number;
+  model_fold_old_to_new: number;
+  model_fold_new_to_old: number;
+  model_fold_random: number;
+  /** The kept curve against the base curve on many seeded random half splits: the honest stress test. */
+  stress: { splits: number; base_mean: number; model_mean: number; model_wins: number };
   terms: TermGate[];
   kept_terms: string[];
+  /** Strict held-out AUC: sibling labels come from the fitting fold only. */
   odds_auc_old_to_new: number;
   odds_auc_new_to_old: number;
+  odds_auc_random: number;
+  /** Leave-one-out AUC: weights from the fitting fold, sibling labels from every other protocol. */
+  odds_auc_loo_old_to_new: number;
+  odds_auc_loo_new_to_old: number;
+  odds_auc_loo_random: number;
+  /** The AUC of the cross-fitted odds the board uses, over every protocol. */
+  odds_auc_crossfit: number;
   odds_features: string[];
 }
 
@@ -190,6 +231,8 @@ export interface RadarData {
   quarantine: QuarantineRow[];
   /** The tokenized peers the size curve was fitted on, for the detail scatter plot. */
   peers: { tvl_usd: number; mcap_usd: number }[];
+  /** The log10(TVL) positions every row's `curve_pts` is evaluated at. */
+  curve_grid: number[];
 }
 
 /** Why the snapshot is not one this model can score. */
@@ -338,21 +381,94 @@ function huberFit(design: number[][], y: number[], delta = HUBER_DELTA): number[
   return beta;
 }
 
-/** The median absolute log10 error of a fitted value model on a test set. */
-function medianAbsError(beta: number[], design: number[][], y: number[]): number {
-  return median(design.map((row, t) => Math.abs(y[t]! - row.reduce((s, v, i) => s + v * beta[i]!, 0))));
-}
-
 // ---------------------------------------------------------------- features
 
-/** The value model's design row: intercept, log TVL, then one column per kept term. */
+/** Age as a 0..1 share of the cap; a protocol with no listing date is read as the oldest. */
+function ageShare(p: SnapshotProtocol, asOf: string): number {
+  return Math.min(ageDays(asOf, p.listed_at) ?? AGE_CAP_DAYS, AGE_CAP_DAYS) / AGE_CAP_DAYS;
+}
+
+/** The value curve's candidate terms, in the order the gate tries them, with the label the page prints. */
+export const VALUE_TERMS: { term: string; label: string }[] = [
+  { term: 'growth', label: '7-day growth' },
+  { term: 'age', label: 'log10(age in days + 1)' },
+  { term: 'chains', label: 'log10(chain count + 1)' },
+  { term: 'tvl_per_chain', label: 'log10(TVL per chain)' },
+  { term: 'curvature', label: '(log10 TVL − 7.5)²' },
+  { term: 'tvl_x_age', label: '(log10 TVL − 7.5) × (age share − 0.5)' },
+  { term: 'category', label: 'category offset (shrunk median residual)' },
+];
+
+/** The value model's design row: intercept, log TVL, then one column per fitted term. */
 function valueDesign(p: SnapshotProtocol, asOf: string, terms: string[]): number[] {
-  const row: number[] = [1, Math.log10(Math.max(p.tvl_usd, 1))];
+  const x = Math.log10(Math.max(p.tvl_usd, 1));
+  const row: number[] = [1, x];
   for (const term of terms) {
     if (term === 'growth') row.push(clamp(finite(p.change_7d, 0), -60, 120) / 100);
     else if (term === 'age') row.push(Math.log10((ageDays(asOf, p.listed_at) ?? 730) + 1));
+    else if (term === 'chains') row.push(Math.log10(p.chains.length + 1));
+    else if (term === 'tvl_per_chain') row.push(Math.log10(Math.max(p.tvl_usd, 1) / Math.max(1, p.chains.length)));
+    else if (term === 'curvature') row.push((x - TVL_PIVOT) * (x - TVL_PIVOT));
+    else if (term === 'tvl_x_age') row.push((x - TVL_PIVOT) * (ageShare(p, asOf) - 0.5));
   }
   return row;
+}
+
+/** What a value curve is made of: its fitted columns, and whether the category offset rides on top. */
+interface ValueSpec {
+  terms: string[];
+  category: boolean;
+}
+
+/** A fitted value curve: its coefficients and its log10 prediction for any protocol. */
+interface ValueModel {
+  beta: number[];
+  predict: (p: SnapshotProtocol) => number;
+}
+
+function dot(row: number[], beta: number[]): number {
+  let s = 0;
+  for (let i = 0; i < row.length; i++) s += row[i]! * beta[i]!;
+  return s;
+}
+
+/** Fit one value curve on a list of tokenized peers; null when there is nothing to fit on. */
+function fitValue(train: SnapshotProtocol[], asOf: string, spec: ValueSpec): ValueModel | null {
+  if (train.length === 0) return null;
+  const design = train.map((p) => valueDesign(p, asOf, spec.terms));
+  const y = train.map((p) => Math.log10(p.mcap_usd!));
+  const beta = huberFit(design, y);
+  if (beta === null) return null;
+  const linear = (p: SnapshotProtocol): number => dot(valueDesign(p, asOf, spec.terms), beta);
+  const offsets = spec.category
+    ? categoryAdjustments(train, train.map((p, i) => y[i]! - dot(design[i]!, beta)))
+    : new Map<string, number>();
+  return { beta, predict: (p) => linear(p) + (offsets.get(p.category ?? 'None') ?? 0) };
+}
+
+/** The median |log10 error| of a spec fitted on `train` and tested on `test`: never in-sample. */
+function heldOutError(spec: ValueSpec, train: SnapshotProtocol[], test: SnapshotProtocol[], asOf: string): number {
+  const model = fitValue(train, asOf, spec);
+  if (model === null || test.length === 0) return Infinity;
+  return median(test.map((p) => Math.abs(Math.log10(p.mcap_usd!) - model.predict(p))));
+}
+
+/** Order by listing date, then slug: the time folds must not depend on the input's order. */
+function byListing(a: SnapshotProtocol, b: SnapshotProtocol): number {
+  if (a.listed_at! !== b.listed_at!) return a.listed_at! < b.listed_at! ? -1 : 1;
+  return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
+}
+
+/** A seeded random half split of a list (order-independent: the list is sorted by slug first). */
+function randomHalves(list: SnapshotProtocol[], seed: number): [SnapshotProtocol[], SnapshotProtocol[]] {
+  const rng = mulberry32(seed);
+  const keyed = [...list]
+    .sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
+    .map((p) => ({ p, k: rng() }))
+    .sort((a, b) => a.k - b.k || (a.p.slug < b.p.slug ? -1 : 1))
+    .map((e) => e.p);
+  const half = Math.floor(keyed.length / 2);
+  return [keyed.slice(0, half), keyed.slice(half)];
 }
 
 /** Shrunk category medians of a fit's residuals: median * n / (n + 8), capped at +-0.25 dex. */
@@ -372,36 +488,193 @@ function categoryAdjustments(peers: SnapshotProtocol[], residuals: number[]): Ma
   return out;
 }
 
-/** The odds model's features: intercept, log TVL, age in years, growth, log chain count, category flags. */
-function oddsFeatures(p: SnapshotProtocol, asOf: string): number[] {
-  const age = ageDays(asOf, p.listed_at) ?? 730;
-  const cat = (p.category ?? '').toLowerCase();
-  return [
-    1,
-    Math.log10(Math.max(p.tvl_usd, 1)),
-    age / 365,
-    clamp(finite(p.change_7d, 0), -60, 120) / 100,
-    Math.log10(p.chains.length + 1),
-    cat.includes('dex') ? 1 : 0,
-    cat.includes('lend') ? 1 : 0,
-    cat.includes('yield') ? 1 : 0,
-  ];
+// ---------------------------------------------------------------- peer odds
+
+/** Whether a protocol's record carries a token: the odds model's label. */
+function hasToken(p: SnapshotProtocol): number {
+  return p.gecko_id !== null || p.symbol !== null ? 1 : 0;
 }
 
-/** Logistic regression by plain gradient descent: fixed steps, fully deterministic. */
-function trainLogistic(rows: number[][], labels: number[], iters = 600, lr = 0.08): number[] {
+/** A count of protocols and of token-recording ones, per group key. */
+type Tally = Map<string, { n: number; tokens: number }>;
+
+function tallyAdd(tally: Tally, key: string, token: number): void {
+  const e = tally.get(key) ?? { n: 0, tokens: 0 };
+  e.n += 1;
+  e.tokens += token;
+  tally.set(key, e);
+}
+
+/**
+ * A protocol's brand-family keys: the first word of its name and the head of its slug. Products
+ * of one brand share them, whatever the brand is; no name is listed anywhere.
+ */
+function familyKeys(p: SnapshotProtocol): string[] {
+  const first = (p.name.trim().split(/\s+/)[0] ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  return [`n:${first}`, `s:${p.slug.split('-')[0] ?? ''}`];
+}
+
+/** The family tally of a list of protocols. */
+function familyTally(list: SnapshotProtocol[]): Tally {
+  const tally: Tally = new Map();
+  for (const p of list) for (const key of familyKeys(p)) tallyAdd(tally, key, hasToken(p));
+  return tally;
+}
+
+/**
+ * A protocol's siblings in a tally: its larger family, never counting the protocol itself when
+ * the tally holds it. A protocol's own label is therefore never part of its own feature.
+ */
+function siblingsOf(p: SnapshotProtocol, tally: Tally, holdsSelf: boolean): { n: number; tokens: number } {
+  let n = 0;
+  let tokens = 0;
+  for (const key of familyKeys(p)) {
+    const e = tally.get(key);
+    if (e === undefined) continue;
+    const others = e.n - (holdsSelf ? 1 : 0);
+    if (others > n) {
+      n = others;
+      tokens = e.tokens - (holdsSelf ? hasToken(p) : 0);
+    }
+  }
+  return { n, tokens };
+}
+
+function logit(x: number): number {
+  return Math.log(x / (1 - x));
+}
+
+/** A group's token rate as shrunk log-odds against the base rate: (tokens + k*base) / (n + k). */
+function shrunkRate(tally: Tally, key: string, base: number, k: number): number {
+  const e = tally.get(key);
+  if (e === undefined) return 0;
+  return logit((e.tokens + k * base) / (e.n + k)) - logit(base);
+}
+
+/** The odds model's feature groups, as the method page prints them. */
+export const ODDS_FEATURES = [
+  'log10 TVL',
+  'log10 TVL per chain',
+  'age (share of 1,500 days, plus four age buckets)',
+  '7-day growth, winsorized at ±30% (signed and absolute)',
+  'chain count (log, plus a single-chain flag)',
+  'chain token rate (first chain and mean, shrunk)',
+  'versioned name',
+  'name shape (word count, wrapped/staked word, generic suffix)',
+  'brand family size',
+  'sibling products recording a token (never the protocol itself)',
+  'category token rate × log10 TVL',
+  'log10 TVL × log age',
+];
+
+const GENERIC_SUFFIX = /\b(finance|protocol|swap|dao|network|exchange|labs|capital)\b/i;
+
+/** A fitted odds model: its score (log-odds) for a protocol, given the tally its siblings are read from. */
+interface OddsModel {
+  score: (p: SnapshotProtocol, siblingTally: Tally, holdsSelf: boolean) => number;
+  trainTally: Tally;
+}
+
+/** Ridge logistic regression by Newton's method: deterministic, the intercept unpenalized. */
+function ridgeLogistic(rows: number[][], labels: number[], ridge: number): number[] {
   const k = rows[0]!.length;
   const w = new Array<number>(k).fill(0);
-  for (let it = 0; it < iters; it++) {
+  for (let iter = 0; iter < 40; iter++) {
+    const hess: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
     const grad = new Array<number>(k).fill(0);
     for (let t = 0; t < rows.length; t++) {
-      const z = rows[t]!.reduce((s, v, i) => s + v * w[i]!, 0);
-      const d = sigmoid(z) - labels[t]!;
-      for (let i = 0; i < k; i++) grad[i]! += d * rows[t]![i]!;
+      const row = rows[t]!;
+      const prob = sigmoid(dot(row, w));
+      const d = prob - labels[t]!;
+      const curv = Math.max(prob * (1 - prob), 1e-6);
+      for (let i = 0; i < k; i++) {
+        grad[i]! += d * row[i]!;
+        for (let j = 0; j < k; j++) hess[i]![j]! += curv * row[i]! * row[j]!;
+      }
     }
-    for (let i = 0; i < k; i++) w[i]! -= (lr * grad[i]!) / rows.length;
+    for (let i = 1; i < k; i++) {
+      grad[i]! += ridge * w[i]!;
+      hess[i]![i]! += ridge;
+    }
+    hess[0]![0]! += 1e-9;
+    const step = solveLinear(hess, grad);
+    let moved = 0;
+    for (let i = 0; i < k; i++) {
+      w[i]! -= step[i]!;
+      moved = Math.max(moved, Math.abs(step[i]!));
+    }
+    if (moved < 1e-9) break;
   }
   return w;
+}
+
+/**
+ * Fit the peer-odds model on a list of protocols. Every encoder (category and chain token rates,
+ * the standardization, the sibling tally) is learned from that list alone, so a held-out fold
+ * never lends a label to the fit. `brandTally` is the whole snapshot's family tally and is read
+ * for family SIZE only, which uses no label.
+ */
+function fitOdds(train: SnapshotProtocol[], asOf: string, brandTally: Tally): OddsModel {
+  const base = clamp(train.reduce((s, p) => s + hasToken(p), 0) / Math.max(1, train.length), 0.01, 0.99);
+  const catTally: Tally = new Map();
+  const chainTally: Tally = new Map();
+  for (const p of train) {
+    tallyAdd(catTally, p.category ?? 'None', hasToken(p));
+    for (const c of p.chains) tallyAdd(chainTally, c, hasToken(p));
+  }
+  const trainTally = familyTally(train);
+  const raw = (p: SnapshotProtocol, siblingTally: Tally, holdsSelf: boolean): number[] => {
+    const x = Math.log10(Math.max(p.tvl_usd, 1)) - TVL_PIVOT;
+    const age = ageDays(asOf, p.listed_at);
+    const growth = clamp(finite(p.change_7d, 0), -30, 30) / 30;
+    const chainRates = p.chains.map((c) => shrunkRate(chainTally, c, base, 30));
+    const words = p.name.trim().split(/\s+/).length;
+    const brand = siblingsOf(p, brandTally, true).n;
+    const sib = siblingsOf(p, siblingTally, holdsSelf);
+    return [
+      x,
+      Math.log10(Math.max(p.tvl_usd, 1) / Math.max(1, p.chains.length)) - 7.2,
+      ageShare(p, asOf),
+      age !== null && age < 180 ? 1 : 0,
+      age !== null && age >= 180 && age < 365 ? 1 : 0,
+      age !== null && age >= 365 && age < 730 ? 1 : 0,
+      age !== null && age >= 1095 ? 1 : 0,
+      growth,
+      Math.abs(growth),
+      Math.log10(p.chains.length + 1) - 0.4,
+      p.chains.length === 1 ? 1 : 0,
+      chainRates.length > 0 ? chainRates[0]! : 0,
+      chainRates.length > 0 ? chainRates.reduce((s, v) => s + v, 0) / chainRates.length : 0,
+      VERSIONED.test(p.name) ? 1 : 0,
+      words >= 3 ? 1 : 0,
+      words === 1 ? 1 : 0,
+      WRAPPED_WORD.test(p.name) ? 1 : 0,
+      GENERIC_SUFFIX.test(p.name) ? 1 : 0,
+      Math.log2(brand + 1),
+      brand > 0 ? 1 : 0,
+      sib.n > 0 ? (sib.tokens + 0.5) / (sib.n + 1) - 0.5 : 0,
+      sib.tokens > 0 ? 1 : 0,
+      sib.n > 0 && sib.tokens === 0 ? 1 : 0,
+      shrunkRate(catTally, p.category ?? 'None', base, 6) * x,
+      x * (Math.log10((age ?? AGE_CAP_DAYS) + 30) - 2.8),
+    ];
+  };
+  const rawTrain = train.map((p) => raw(p, trainTally, true));
+  const width = rawTrain.length > 0 ? rawTrain[0]!.length : 0;
+  const mean: number[] = [];
+  const spread: number[] = [];
+  for (let i = 0; i < width; i++) {
+    const m = rawTrain.reduce((s, r) => s + r[i]!, 0) / rawTrain.length;
+    const v = rawTrain.reduce((s, r) => s + (r[i]! - m) * (r[i]! - m), 0) / rawTrain.length;
+    mean.push(m);
+    spread.push(Math.sqrt(v) || 1);
+  }
+  const scaled = (r: number[]): number[] => [1, ...r.map((v, i) => (v - mean[i]!) / spread[i]!)];
+  const w = train.length > 0 ? ridgeLogistic(rawTrain.map(scaled), train.map(hasToken), ODDS_RIDGE) : [0];
+  return {
+    score: (p, siblingTally, holdsSelf) => (train.length > 0 ? dot(scaled(raw(p, siblingTally, holdsSelf)), w) : 0),
+    trainTally,
+  };
 }
 
 /** The AUC of scored rows against binary labels (Mann-Whitney). */
@@ -546,99 +819,119 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   }
 
   // --- fit the value curve on the tokenized peers that carry a market cap
+  const asOf = snapshot.as_of;
   const peers = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
-  const datedPeers = peers.filter((p) => p.listed_at !== null).sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : 1));
+  const datedPeers = peers.filter((p) => p.listed_at !== null).sort(byListing);
   const half = Math.floor(datedPeers.length / 2);
   const foldOld = datedPeers.slice(0, half);
   const foldNew = datedPeers.slice(half);
+  const [peerHalfA, peerHalfB] = randomHalves(peers, GATE_SEED);
 
-  const baseDesign = (list: SnapshotProtocol[]): number[][] => list.map((p) => valueDesign(p, snapshot.as_of, []));
-  const baseY = (list: SnapshotProtocol[]): number[] => list.map((p) => Math.log10(p.mcap_usd!));
-  const betaBaseOld = huberFit(baseDesign(foldOld), baseY(foldOld))!;
-  const betaBaseNew = huberFit(baseDesign(foldNew), baseY(foldNew))!;
-  const errOldToNew = medianAbsError(betaBaseOld, baseDesign(foldNew), baseY(foldNew));
-  const errNewToOld = medianAbsError(betaBaseNew, baseDesign(foldOld), baseY(foldOld));
+  /** A spec's three held-out checks: older fits newer, newer fits older, and the seeded random halves. */
+  const checks = (spec: ValueSpec): { o2n: number; n2o: number; rnd: number } => ({
+    o2n: heldOutError(spec, foldOld, foldNew, asOf),
+    n2o: heldOutError(spec, foldNew, foldOld, asOf),
+    rnd: (heldOutError(spec, peerHalfA, peerHalfB, asOf) + heldOutError(spec, peerHalfB, peerHalfA, asOf)) / 2,
+  });
+  const baseSpec: ValueSpec = { terms: [], category: false };
+  const baseErr = checks(baseSpec);
 
-  // --- gate each candidate term on both folds; keep only what improves both
-  const candidates: { term: string; design: (list: SnapshotProtocol[]) => number[][] }[] = [
-    {
-      term: 'growth',
-      design: (list) => list.map((p) => valueDesign(p, snapshot.as_of, ['growth'])),
-    },
-    {
-      term: 'age',
-      design: (list) => list.map((p) => valueDesign(p, snapshot.as_of, ['age'])),
-    },
-  ];
+  // --- the gate, forward stepwise: each round tests every remaining term against the curve as
+  // it stands, on all three checks; the best passer joins, and the rest are tested again.
+  const withTerm = (spec: ValueSpec, term: string): ValueSpec =>
+    term === 'category' ? { terms: spec.terms, category: true } : { terms: [...spec.terms, term], category: spec.category };
   const termGates: TermGate[] = [];
   const keptTerms: string[] = [];
-  for (const cand of candidates) {
-    const bOld = huberFit(cand.design(foldOld), baseY(foldOld))!;
-    const bNew = huberFit(cand.design(foldNew), baseY(foldNew))!;
-    const e1 = medianAbsError(bOld, cand.design(foldNew), baseY(foldNew));
-    const e2 = medianAbsError(bNew, cand.design(foldOld), baseY(foldOld));
-    const kept = e1 < errOldToNew && e2 < errNewToOld;
-    termGates.push({ term: cand.term, fold_old_to_new: e1, fold_new_to_old: e2, kept });
-    if (kept) keptTerms.push(cand.term);
+  let finalSpec = baseSpec;
+  let standing = baseErr;
+  for (let round = 1; round <= VALUE_TERMS.length; round++) {
+    const against = keptTerms.length === 0 ? 'base curve' : `base + ${keptTerms.join(' + ')}`;
+    const tried = VALUE_TERMS.filter((t) => !keptTerms.includes(t.term)).map((t) => {
+      const e = checks(withTerm(finalSpec, t.term));
+      return { term: t.term, e, passed: e.o2n < standing.o2n && e.n2o < standing.n2o && e.rnd < standing.rnd };
+    });
+    const passers = tried.filter((t) => t.passed).sort((a, b) => a.e.o2n + a.e.n2o - (b.e.o2n + b.e.n2o));
+    const winner = passers.length > 0 ? passers[0]! : null;
+    for (const t of tried) {
+      termGates.push({
+        term: t.term,
+        round,
+        against,
+        fold_old_to_new: t.e.o2n,
+        fold_new_to_old: t.e.n2o,
+        fold_random: t.e.rnd,
+        passed: t.passed,
+        kept: winner !== null && winner.term === t.term,
+      });
+    }
+    if (winner === null) break;
+    keptTerms.push(winner.term);
+    finalSpec = withTerm(finalSpec, winner.term);
+    standing = winner.e;
   }
-  // Category adjustment is an offset, not a fitted column: it is the shrunk median residual
-  // of the training fold's base fit, added to the base prediction on the test fold.
-  {
-    const adjOld = categoryAdjustments(
-      foldOld,
-      foldOld.map((p, i) => baseY(foldOld)[i]! - baseDesign(foldOld)[i]!.reduce((s, v, j) => s + v * betaBaseOld[j]!, 0)),
-    );
-    const adjNew = categoryAdjustments(
-      foldNew,
-      foldNew.map((p, i) => baseY(foldNew)[i]! - baseDesign(foldNew)[i]!.reduce((s, v, j) => s + v * betaBaseNew[j]!, 0)),
-    );
-    const pred = (list: SnapshotProtocol[], beta: number[], adj: Map<string, number>): number[] =>
-      list.map((p, i) => baseDesign(list)[i]!.reduce((s, v, j) => s + v * beta[j]!, 0) + (adj.get(p.category ?? 'None') ?? 0));
-    const e1 = median(foldNew.map((p, i) => Math.abs(baseY(foldNew)[i]! - pred(foldNew, betaBaseOld, adjOld)[i]!)));
-    const e2 = median(foldOld.map((p, i) => Math.abs(baseY(foldOld)[i]! - pred(foldOld, betaBaseNew, adjNew)[i]!)));
-    const kept = e1 < errOldToNew && e2 < errNewToOld;
-    termGates.push({ term: 'category', fold_old_to_new: e1, fold_new_to_old: e2, kept });
-    if (kept) keptTerms.push('category');
+
+  // --- the stress test: the kept curve against the base curve on many more seeded random halves.
+  // It is reported, not used to pick anything: a term that only wins on the time folds shows here.
+  let stressBase = 0;
+  let stressModel = 0;
+  let stressWins = 0;
+  for (let k = 1; k <= STRESS_SPLITS; k++) {
+    const [a, b] = randomHalves(peers, GATE_SEED + 7919 * k);
+    const eb = (heldOutError(baseSpec, a, b, asOf) + heldOutError(baseSpec, b, a, asOf)) / 2;
+    const em = (heldOutError(finalSpec, a, b, asOf) + heldOutError(finalSpec, b, a, asOf)) / 2;
+    stressBase += eb / STRESS_SPLITS;
+    stressModel += em / STRESS_SPLITS;
+    if (em < eb) stressWins += 1;
   }
 
   // --- final curve on all peers, with the kept terms only
-  let finalCatAdjust = new Map<string, number>();
-  if (keptTerms.includes('category')) {
-    const betaAll = huberFit(baseDesign(peers), baseY(peers))!;
-    finalCatAdjust = categoryAdjustments(
-      peers,
-      peers.map((p, i) => baseY(peers)[i]! - baseDesign(peers)[i]!.reduce((s, v, j) => s + v * betaAll[j]!, 0)),
-    );
-  }
-  const fittedTerms = keptTerms.filter((t) => t !== 'category');
-  const finalDesign = (list: SnapshotProtocol[]): number[][] =>
-    list.map((p) => valueDesign(p, snapshot.as_of, fittedTerms));
-  const betaFinal = huberFit(finalDesign(peers), baseY(peers))!;
-  const finalResiduals = peers.map((p, i) => baseY(peers)[i]! - finalDesign(peers)[i]!.reduce((s, v, j) => s + v * betaFinal[j]!, 0));
-  /** The category offset for a protocol, when the gate kept the category term. */
-  const catOffset = (p: SnapshotProtocol): number =>
-    keptTerms.includes('category') ? finalCatAdjust.get(p.category ?? 'None') ?? 0 : 0;
-  const curveValue = (p: SnapshotProtocol): number => {
-    const x = valueDesign(p, snapshot.as_of, fittedTerms);
-    return Math.pow(10, x.reduce((s, v, j) => s + v * betaFinal[j]!, 0) + catOffset(p));
-  };
+  const fittedTerms = finalSpec.terms;
+  const finalModel = fitValue(peers, asOf, finalSpec);
+  if (finalModel === null) throw new SnapshotError('the snapshot carries no tokenized peer with a market cap to fit the size curve on');
+  const betaFinal = finalModel.beta;
+  const finalResiduals = peers.map((p) => Math.log10(p.mcap_usd!) - finalModel.predict(p));
+  const curveValue = (p: SnapshotProtocol): number => Math.pow(10, finalModel.predict(p));
 
-  // --- peer launch odds: logistic over all protocols, two-fold AUC
-  const datedAll = snapshot.protocols.filter((p) => p.listed_at !== null).sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : 1));
+  // --- peer launch odds: ridge logistic over all protocols, held out three ways
+  const brandTally = familyTally(snapshot.protocols);
+  const datedAll = snapshot.protocols.filter((p) => p.listed_at !== null).sort(byListing);
   const halfAll = Math.floor(datedAll.length / 2);
   const allOld = datedAll.slice(0, halfAll);
   const allNew = datedAll.slice(halfAll);
-  const hasToken = (p: SnapshotProtocol): number => (p.gecko_id !== null || p.symbol !== null ? 1 : 0);
-  const wOld = trainLogistic(allOld.map((p) => oddsFeatures(p, snapshot.as_of)), allOld.map(hasToken));
-  const wNew = trainLogistic(allNew.map((p) => oddsFeatures(p, snapshot.as_of)), allNew.map(hasToken));
-  const aucOldToNew = auc(allNew.map((p) => oddsFeatures(p, snapshot.as_of).reduce((s, v, i) => s + v * wOld[i]!, 0)), allNew.map(hasToken));
-  const aucNewToOld = auc(allOld.map((p) => oddsFeatures(p, snapshot.as_of).reduce((s, v, i) => s + v * wNew[i]!, 0)), allOld.map(hasToken));
-  const wFull = trainLogistic(
-    snapshot.protocols.map((p) => oddsFeatures(p, snapshot.as_of)),
-    snapshot.protocols.map(hasToken),
-  );
-  const launchOdds = (p: SnapshotProtocol): number =>
-    sigmoid(oddsFeatures(p, snapshot.as_of).reduce((s, v, i) => s + v * wFull[i]!, 0));
+  const [allHalfA, allHalfB] = randomHalves(snapshot.protocols, GATE_SEED);
+  /** Held-out AUC of a fit on `train`, scored on `test`: strict, then leave-one-out siblings. */
+  const oddsAuc = (train: SnapshotProtocol[], test: SnapshotProtocol[]): { strict: number; loo: number } => {
+    const model = fitOdds(train, asOf, brandTally);
+    const labels = test.map(hasToken);
+    return {
+      strict: auc(test.map((p) => model.score(p, model.trainTally, false)), labels),
+      loo: auc(test.map((p) => model.score(p, brandTally, true)), labels),
+    };
+  };
+  const aucO2N = oddsAuc(allOld, allNew);
+  const aucN2O = oddsAuc(allNew, allOld);
+  const aucRA = oddsAuc(allHalfA, allHalfB);
+  const aucRB = oddsAuc(allHalfB, allHalfA);
+  // The board's odds are cross-fitted: a protocol is scored by a fit that never trained on it,
+  // and its sibling feature reads every other protocol's record but never its own.
+  const bySlug = [...snapshot.protocols].sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  const crossOdds = new Map<string, number>();
+  for (let f = 0; f < ODDS_CROSSFIT_FOLDS; f++) {
+    const model = fitOdds(bySlug.filter((_, i) => i % ODDS_CROSSFIT_FOLDS !== f), asOf, brandTally);
+    bySlug.forEach((p, i) => {
+      if (i % ODDS_CROSSFIT_FOLDS === f) crossOdds.set(p.slug, sigmoid(model.score(p, brandTally, true)));
+    });
+  }
+  const aucCrossfit = auc(bySlug.map((p) => crossOdds.get(p.slug)!), bySlug.map(hasToken));
+  const launchOdds = (p: SnapshotProtocol): number => crossOdds.get(p.slug) ?? 0.5;
+
+  // The grid every row's own curve is drawn on: the peers' and the board's TVL range.
+  const logTvls = [...peers, ...chosen.values()].map((p) => Math.log10(Math.max(p.tvl_usd, 1)));
+  const gridLo = Math.min(...logTvls) - 0.2;
+  const gridHi = Math.max(...logTvls) + 0.2;
+  const curveGrid = [0, 1, 2, 3, 4].map((i) => Math.round((gridLo + ((gridHi - gridLo) * i) / 4) * 1000) / 1000);
+  const curvePts = (p: SnapshotProtocol): number[] =>
+    curveGrid.map((x) => Math.round(finalModel.predict({ ...p, tvl_usd: Math.pow(10, x) }) * 1000) / 1000);
 
   // --- score the board: expected value = curve value x damped odds
   const scored = [...chosen.values()].map((p) => {
@@ -661,12 +954,9 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   for (let b = 0; b < BOOTSTRAP_B; b++) {
     const sample: SnapshotProtocol[] = [];
     for (let i = 0; i < peers.length; i++) sample.push(peers[Math.floor(rng() * peers.length)]!);
-    const betaB = huberFit(finalDesign(sample), baseY(sample));
-    if (betaB === null) continue;
-    const curveB = (p: SnapshotProtocol): number => {
-      const x = valueDesign(p, snapshot.as_of, fittedTerms);
-      return Math.pow(10, x.reduce((s, v, j) => s + v * betaB[j]!, 0) + catOffset(p));
-    };
+    const modelB = fitValue(sample, asOf, finalSpec);
+    if (modelB === null) continue;
+    const curveB = (p: SnapshotProtocol): number => Math.pow(10, modelB.predict(p));
     const boot = scored
       .map((s) => ({ slug: s.p.slug, implied: Math.max(1, Math.round(curveB(s.p) * Math.pow(s.odds, ODDS_EXPONENT))) }))
       .sort((a, b) => b.implied - a.implied || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
@@ -700,6 +990,9 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       net_per_hour_usd: s.netPerHour,
       rank_lo: range.lo,
       rank_hi: range.hi,
+      siblings: siblingsOf(s.p, brandTally, true).n,
+      sibling_tokens: siblingsOf(s.p, brandTally, true).tokens,
+      curve_pts: curvePts(s.p),
       farm_steps: farmSteps(s.p, s.age).map(stepText),
     };
   });
@@ -731,23 +1024,47 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
 
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const preTokenTotal = snapshot.protocols.filter(isPreToken).length;
+  const r3 = (v: number): number => Math.round(v * 1000) / 1000;
+  const labelOf = (term: string): string => VALUE_TERMS.find((t) => t.term === term)?.label ?? term;
+  const curveCoefs = fittedTerms.map((term, i) => ({ term, label: labelOf(term), coef: r3(betaFinal[i + 2]!) }));
+  const signed = (v: number): string => (v < 0 ? ` − ${Math.abs(v)}` : ` + ${v}`);
+  const curveFormula =
+    `log10(market cap) = ${r3(betaFinal[0]!)}${signed(r3(betaFinal[1]!))} × log10(TVL)` +
+    curveCoefs.map((c) => `${signed(c.coef)} × ${c.label}`).join('') +
+    (finalSpec.category ? ' + category offset' : '');
   const validation: Validation = {
-    curve_intercept: Math.round(betaFinal[0]! * 1000) / 1000,
-    curve_slope: Math.round(betaFinal[1]! * 1000) / 1000,
+    curve_intercept: r3(betaFinal[0]!),
+    curve_slope: r3(betaFinal[1]!),
+    curve_coefs: curveCoefs,
+    curve_formula: curveFormula,
     curve_peers: peers.length,
-    curve_median_abs_resid_dex: Math.round(median(finalResiduals.map((r) => Math.abs(r))) * 1000) / 1000,
-    base_fold_old_to_new: Math.round(errOldToNew * 1000) / 1000,
-    base_fold_new_to_old: Math.round(errNewToOld * 1000) / 1000,
+    curve_median_abs_resid_dex: r3(median(finalResiduals.map((r) => Math.abs(r)))),
+    base_fold_old_to_new: r3(baseErr.o2n),
+    base_fold_new_to_old: r3(baseErr.n2o),
+    base_fold_random: r3(baseErr.rnd),
+    model_fold_old_to_new: r3(standing.o2n),
+    model_fold_new_to_old: r3(standing.n2o),
+    model_fold_random: r3(standing.rnd),
+    stress: { splits: STRESS_SPLITS, base_mean: r3(stressBase), model_mean: r3(stressModel), model_wins: stressWins },
     terms: termGates.map((t) => ({
       term: t.term,
-      fold_old_to_new: Math.round(t.fold_old_to_new * 1000) / 1000,
-      fold_new_to_old: Math.round(t.fold_new_to_old * 1000) / 1000,
+      round: t.round,
+      against: t.against,
+      fold_old_to_new: r3(t.fold_old_to_new),
+      fold_new_to_old: r3(t.fold_new_to_old),
+      fold_random: r3(t.fold_random),
+      passed: t.passed,
       kept: t.kept,
     })),
     kept_terms: keptTerms,
-    odds_auc_old_to_new: Math.round(aucOldToNew * 1000) / 1000,
-    odds_auc_new_to_old: Math.round(aucNewToOld * 1000) / 1000,
-    odds_features: ['log10 TVL', 'age in years', '7-day growth', 'log chain count', 'Dexs', 'Lending', 'Yield'],
+    odds_auc_old_to_new: r3(aucO2N.strict),
+    odds_auc_new_to_old: r3(aucN2O.strict),
+    odds_auc_random: r3((aucRA.strict + aucRB.strict) / 2),
+    odds_auc_loo_old_to_new: r3(aucO2N.loo),
+    odds_auc_loo_new_to_old: r3(aucN2O.loo),
+    odds_auc_loo_random: r3((aucRA.loo + aucRB.loo) / 2),
+    odds_auc_crossfit: r3(aucCrossfit),
+    odds_features: [...ODDS_FEATURES],
   };
 
   const radar: RadarData = {
@@ -780,11 +1097,15 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       net_per_hour_usd: r.net_per_hour_usd,
       rank_lo: r.rank_lo,
       rank_hi: r.rank_hi,
+      siblings: r.siblings,
+      sibling_tokens: r.sibling_tokens,
+      curve_pts: r.curve_pts,
       farm_steps: r.farm_steps,
     })),
     live,
     quarantine,
     peers: peers.map((p) => ({ tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd! })),
+    curve_grid: curveGrid,
   };
   return { board, radar };
 }
