@@ -342,9 +342,31 @@
       '</dl></div>' +
       '<div class="tablewrap"><table><thead><tr><th>Held-out AUC</th><th class="num">Older fits, newer tests</th><th class="num">Newer fits, older tests</th><th class="num">Random halves (mean)</th></tr></thead><tbody>' +
       '<tr><td>Strict <small>sibling labels from the fitting fold only</small></td><td class="num">' + n3(v.odds_auc_old_to_new) + '</td><td class="num">' + n3(v.odds_auc_new_to_old) + '</td><td class="num">' + n3(v.odds_auc_random) + '</td></tr>' +
+      '<tr><td>Previous set (aperture-2) <small>same strict checks, refitted here so the change is shown, not claimed</small></td><td class="num">' + n3(v.odds_previous.old_to_new) + '</td><td class="num">' + n3(v.odds_previous.new_to_old) + '</td><td class="num">' + n3(v.odds_previous.random) + '</td></tr>' +
       '<tr><td>Leave-one-out siblings <small>weights from the fitting fold; sibling labels from every other protocol, never its own: how the board is scored</small></td><td class="num">' + n3(v.odds_auc_loo_old_to_new) + '</td><td class="num">' + n3(v.odds_auc_loo_new_to_old) + '</td><td class="num">' + n3(v.odds_auc_loo_random) + '</td></tr>' +
       '</tbody></table></div>' +
       '<p class="note">The strict row is the conservative one and is the figure in the header. The second row is higher because a held-out protocol may read its siblings’ records from its own fold; both are printed so neither stands in for the other.</p>' +
+      '<h4>Confirmation folds — no part in choosing the features</h4>' +
+      '<p class="lede">The chain-identity groups were chosen on the time folds and random halves above, so these four checks are the honest retest: folds the choice never saw.</p>' +
+      '<div class="tablewrap"><table><thead><tr><th>Check (strict AUC)</th><th class="num">Previous set</th><th class="num">This set</th></tr></thead><tbody>' +
+      (v.odds_confirm || []).map(function (c) {
+        return '<tr><td>' + esc(c.check) + '</td><td class="num">' + n3(c.previous) + '</td><td class="num"><b>' + n3(c.model) + '</b></td></tr>';
+      }).join('') +
+      '</tbody></table></div>' +
+      '<h4>Ablation — one feature group left out (strict AUC)</h4>' +
+      '<p class="lede">Each row refits without that group. The full set scores ' + n3(v.odds_auc_old_to_new) + ' / ' + n3(v.odds_auc_new_to_old) + ' / ' + n3(v.odds_auc_random) + '; a row below that line is a group the board would miss.</p>' +
+      '<div class="tablewrap"><table><thead><tr><th>Group left out</th><th class="num">Older fits, newer tests</th><th class="num">Newer fits, older tests</th><th class="num">Random halves (mean)</th></tr></thead><tbody>' +
+      (v.odds_ablation || []).map(function (a) {
+        return '<tr><td>' + esc(a.group) + '</td><td class="num">' + n3(a.old_to_new) + '</td><td class="num">' + n3(a.new_to_old) + '</td><td class="num">' + n3(a.random) + '</td></tr>';
+      }).join('') +
+      '</tbody></table></div>' +
+      '<h4>Calibration — cross-fitted board odds in five equal bins</h4>' +
+      '<p class="lede">Protocols sorted by their cross-fitted odds, cut into five equal bins: mean predicted odds against the share that actually record a token.</p>' +
+      '<div class="tablewrap"><table><thead><tr><th>Bin</th><th class="num">Protocols</th><th class="num">Mean predicted odds</th><th class="num">Observed token share</th></tr></thead><tbody>' +
+      (v.odds_calibration || []).map(function (b, i) {
+        return '<tr><td>' + (i + 1) + '</td><td class="num">' + b.n + '</td><td class="num">' + n3(b.predicted) + '</td><td class="num">' + n3(b.observed) + '</td></tr>';
+      }).join('') +
+      '</tbody></table></div>' +
       '<h3>4 · Farm economics (stated assumptions, not data)</h3>' +
       '<div class="panel"><dl class="kv">' +
       '<dt>Community share</dt><dd>5% of implied value reaches farmers</dd>' +
